@@ -625,29 +625,172 @@ namespace NINA.Plugin.OnStepXTools.Equipment {
         public Task ForceModelActivationAsync(CancellationToken ct = default) =>
             GatedSendAckAsync(OnStepXProtocol.AlignmentActivate(), ct);
 
+        // Writes a pointing model and activates it. The model is only activated when every
+        // coefficient reads back as sent. When that fails, the model that was in the mount is put
+        // back (or, if that fails too, cleared): :SX0n writes straight into the model that OnStepX
+        // uses, and OnStepX saves an active model when it parks.
         public async Task WriteCoefficientsAsync(AlignmentModelCoefficients c, CancellationToken ct = default) {
             var expected = RoundCoefficients(c);
-            var mountType = await GetMountTypeAsync(ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x00, expected.Ax1Cor), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x01, expected.Ax2Cor), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x02, expected.AltCor), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x03, expected.AzmCor), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x04, expected.DoCor), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x05, expected.PdCor), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(OnStepXProtocol.IsForkOrAltAz(mountType) ? 0x06 : 0x07, expected.DfCor), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x08, expected.TfCor), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x0a, expected.Hcp), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x0b, expected.Hca), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x0c, expected.Dcp), ct);
-            await GatedSendAckAsync(OnStepXProtocol.SetCoefficient(0x0d, expected.Dca), ct);
-            await GatedSendAckAsync(OnStepXProtocol.AlignmentActivate(), ct);
 
-            // reread from the mount to verify that the coefficients were properly written
-            var actual = await GetCoefficientsAsync(ct);
-            if (actual == null || !CoefficientsMatch(expected, RoundCoefficients(actual))) {
-                throw new InvalidOperationException("OnStepX coefficient write verification failed.");
+            // OnStepX 10.29a and later refuse a coefficient beyond its limit and keep the old
+            // value. Check before anything is sent, so that the model in the mount stays as it is.
+            var limits = AlignmentModelLimits.For(State.FirmwareVersion ?? await GetFirmwareVersionAsync(ct));
+            if (limits != null) {
+                var violations = limits.Violations(c);
+                if (violations.Count > 0)
+                    throw new InvalidOperationException(
+                        $"Pointing model not written, OnStepX would refuse: {string.Join(", ", violations)}. " +
+                        "The model in the mount is unchanged.");
             }
+
+            // dfCor lives in another register on fork and alt-az mounts, so a missing reply must
+            // not be taken for a mount type.
+            var mountTypeCode = await ReadIntStrictAsync(OnStepXProtocol.GetMountType(), ct);
+            if (mountTypeCode == null)
+                throw new InvalidOperationException(
+                    "Pointing model not written: OnStepX did not report its mount type. The model in the mount is unchanged.");
+
+            var terms = new (string Name, int Register, int Value)[] {
+                ("ax1Cor", 0x00, expected.Ax1Cor),
+                ("ax2Cor", 0x01, expected.Ax2Cor),
+                ("altCor", 0x02, expected.AltCor),
+                ("azmCor", 0x03, expected.AzmCor),
+                ("doCor",  0x04, expected.DoCor),
+                ("pdCor",  0x05, expected.PdCor),
+                ("dfCor",  OnStepXProtocol.IsForkOrAltAz((MountType)mountTypeCode.Value) ? 0x06 : 0x07, expected.DfCor),
+                ("tfCor",  0x08, expected.TfCor),
+                ("hcp",    0x0a, expected.Hcp),
+                ("hca",    0x0b, expected.Hca),
+                ("dcp",    0x0c, expected.Dcp),
+                ("dca",    0x0d, expected.Dca)
+            };
+
+            // What is in the mount now: to tell "nothing was written" from "partly written", and
+            // to put it back.
+            var before = new int[terms.Length];
+            for (int i = 0; i < terms.Length; i++) {
+                var read = await ReadIntStrictAsync(OnStepXProtocol.GetCoefficient(terms[i].Register), ct);
+                if (read == null)
+                    throw new InvalidOperationException(
+                        $"Pointing model not written: OnStepX did not report {terms[i].Name}. The model in the mount is unchanged.");
+                before[i] = read.Value;
+            }
+
+            // A write that stops halfway leaves a mix of old and new terms. From the first write on,
+            // the sequence is therefore not cancelled by the caller, only by its own time limit.
+            ct.ThrowIfCancellationRequested();
+            List<string> wrong;
+            var written = false;
+            try {
+                using var deadline = new CancellationTokenSource(WriteSequenceTimeout);
+                wrong = await WriteAndVerifyAsync(terms, Array.ConvertAll(terms, t => t.Value), deadline.Token);
+                if (wrong.Count == 0) {
+                    written = true;
+                    // Idempotent, so a lost reply is no reason to give up at once.
+                    if (await GatedSendBoolAsync(OnStepXProtocol.AlignmentActivate(), deadline.Token) ||
+                        await GatedSendBoolAsync(OnStepXProtocol.AlignmentActivate(), deadline.Token)) return;
+                }
+            } catch (Exception ex) {
+                wrong = new List<string> { ex is OperationCanceledException ? "no answer in time" : ex.Message };
+            }
+
+            if (written)
+                throw new InvalidOperationException(
+                    "OnStepX did not confirm the activation of the pointing model. " +
+                    "The coefficients are in the mount, but the model may not be in use.");
+
+            throw new InvalidOperationException(
+                $"OnStepX did not accept the pointing model ({string.Join(", ", wrong)}). " +
+                await RecoverModelAsync(terms, before));
         }
+
+        private static readonly TimeSpan WriteSequenceTimeout = TimeSpan.FromSeconds(30);
+        // Longer than the write itself: a link that was too slow for the write must still get the
+        // chance to put the old values back.
+        private static readonly TimeSpan WriteBackTimeout = TimeSpan.FromSeconds(90);
+
+        // Sends the values and reads them back. Returns what went wrong, per term; empty when every
+        // term reads back as sent. The read-back decides, not the reply to the write: a reply, or
+        // the command itself, can get lost. Stops at the first term that does not arrive after two
+        // tries, because recent OnStepX (after 10.30e) refuses them all while it slews, parks,
+        // homes or calculates a model.
+        private async Task<List<string>> WriteAndVerifyAsync(
+            (string Name, int Register, int Value)[] terms, int[] values, CancellationToken ct) {
+
+            var wrong = new List<string>();
+            for (int i = 0; i < terms.Length; i++) {
+                var set = OnStepXProtocol.SetCoefficient(terms[i].Register, values[i]);
+                var get = OnStepXProtocol.GetCoefficient(terms[i].Register);
+                int? read = values[i];
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    if (await GatedSendBoolAsync(set, ct)) { read = values[i]; break; }
+                    read = await ReadIntStrictAsync(get, ct);
+                    if (read == values[i]) break;
+                }
+                if (read == values[i]) continue;
+                wrong.Add(read == null ? $"{terms[i].Name}: no reply" : $"{terms[i].Name} {values[i]}: refused");
+                return wrong;
+            }
+
+            for (int i = 0; i < terms.Length; i++) {
+                var get = OnStepXProtocol.GetCoefficient(terms[i].Register);
+                var read = await ReadIntStrictAsync(get, ct);
+                if (read != values[i]) {
+                    // Send it once more before giving up on the whole model.
+                    await GatedSendBoolAsync(OnStepXProtocol.SetCoefficient(terms[i].Register, values[i]), ct);
+                    read = await ReadIntStrictAsync(get, ct);
+                }
+                if (read == null) wrong.Add($"{terms[i].Name}: no reply");
+                else if (read != values[i]) wrong.Add($"{terms[i].Name}: sent {values[i]}, read {read}");
+            }
+            return wrong;
+        }
+
+        // After a failed write: leaves the mount with the model it had, or else without a model,
+        // and returns what to tell the user about that. Each step has its own time limit, so that
+        // a step that runs out of time does not take the next one with it.
+        private async Task<string> RecoverModelAsync((string Name, int Register, int Value)[] terms, int[] before) {
+            try {
+                using var deadline = new CancellationTokenSource(WriteSequenceTimeout);
+                var unchanged = true;
+                for (int i = 0; i < terms.Length && unchanged; i++)
+                    unchanged = await ReadIntStrictAsync(OnStepXProtocol.GetCoefficient(terms[i].Register), deadline.Token) == before[i];
+                if (unchanged)
+                    return "The model in the mount is unchanged. " +
+                           "OnStepX may refuse a model while it slews, parks, homes or calculates one.";
+            } catch (Exception ex) {
+                Logger.Error($"OnStepX: reading the pointing model after a failed write: {ex.Message}");
+            }
+
+            try {
+                using var deadline = new CancellationTokenSource(WriteBackTimeout);
+                if ((await WriteAndVerifyAsync(terms, before, deadline.Token)).Count == 0)
+                    return "The model that was in the mount has been put back.";
+            } catch (Exception ex) {
+                Logger.Error($"OnStepX: putting the previous pointing model back failed: {ex.Message}");
+            }
+
+            try {
+                using var deadline = new CancellationTokenSource(WriteSequenceTimeout);
+                // The reply is not used: the read-back decides.
+                await GatedSendBoolAsync(OnStepXProtocol.AlignmentReset(), deadline.Token);
+                var cleared = true;
+                for (int i = 0; i < terms.Length && cleared; i++)
+                    cleared = await ReadIntStrictAsync(OnStepXProtocol.GetCoefficient(terms[i].Register), deadline.Token) == 0;
+                if (cleared)
+                    return "The model that was in the mount could not be put back, so the pointing model was cleared.";
+            } catch (Exception ex) {
+                Logger.Error($"OnStepX: clearing the pointing model failed: {ex.Message}");
+            }
+
+            return "The pointing model in the mount may now be incomplete and could not be put back or cleared " +
+                   "(OnStepX may refuse this while it slews, parks, homes or calculates a model): " +
+                   "clear it before using or parking the mount.";
+        }
+
+        // Null when there is no usable reply, also after one more try.
+        private async Task<int?> ReadIntStrictAsync(string command, CancellationToken ct) =>
+            ParseInt(await GatedSendStringAsync(command, ct)) ?? ParseInt(await GatedSendStringAsync(command, ct));
 
         // ── Gated transport access ──────────────────────────────────────────────
         //
@@ -760,20 +903,6 @@ namespace NINA.Plugin.OnStepXTools.Equipment {
             Dcp = OnStepXProtocol.RoundToInt(c.Dcp),
             Dca = OnStepXProtocol.RoundToInt(c.Dca)
         };
-
-        private static bool CoefficientsMatch(RoundedCoefficients expected, RoundedCoefficients actual) =>
-            expected.Ax1Cor == actual.Ax1Cor &&
-            expected.Ax2Cor == actual.Ax2Cor &&
-            expected.AltCor == actual.AltCor &&
-            expected.AzmCor == actual.AzmCor &&
-            expected.DoCor == actual.DoCor &&
-            expected.PdCor == actual.PdCor &&
-            expected.DfCor == actual.DfCor &&
-            expected.TfCor == actual.TfCor &&
-            expected.Hcp == actual.Hcp &&
-            expected.Hca == actual.Hca &&
-            expected.Dcp == actual.Dcp &&
-            expected.Dca == actual.Dca;
 
         private static bool HasModelData(AlignmentModelCoefficients c) {
             var rounded = RoundCoefficients(c);

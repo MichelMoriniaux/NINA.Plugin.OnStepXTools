@@ -24,6 +24,17 @@ namespace NINA.Plugin.OnStepXTools.Tests {
         private int _lastStar;
 
         public MountType MountType { get; set; } = MountType.GEM;
+        // Reply to :GVN#. From 10.29a OnStepX refuses coefficients beyond the limits below.
+        public string FirmwareVersion { get; set; } = "10.31b";
+        // False simulates firmware before 10.29a, which stores any value.
+        public bool EnforceCoefficientLimits { get; set; } = true;
+        // When set, this :SX0n register is answered with 1 but keeps its old value.
+        public char? SilentlyDroppedRegister { get; set; }
+        // Commands for which this returns true are answered with 0 and do nothing, as recent
+        // OnStepX (after 10.30e) does with every :SX0n command while it slews, parks or homes.
+        public Func<string, bool>? Refuse { get; set; }
+        // Commands for which this returns true are carried out, but their reply is lost.
+        public Func<string, bool>? LoseReply { get; set; }
         public int MaxStars { get; set; } = 9;
         public bool ModelIsReady { get; private set; }
         public bool FocuserHomed { get; private set; }
@@ -32,14 +43,20 @@ namespace NINA.Plugin.OnStepXTools.Tests {
         public List<string> Commands { get; } = new();
         public List<string> Faults { get; } = new();
 
-        public string? SendString(string command) => Send(command, expectReply: true);
+        public string? SendString(string command) {
+            var reply = Send(command, expectReply: true);
+            return LoseReply != null && LoseReply(command) ? null : reply;
+        }
 
         public bool SendBlind(string command) {
             var reply = Send(command, expectReply: false);
             return reply != "0";
         }
 
-        public bool SendBool(string command) => Send(command, expectReply: true) == "1";
+        public bool SendBool(string command) {
+            var reply = Send(command, expectReply: true);
+            return !(LoseReply != null && LoseReply(command)) && reply == "1";
+        }
 
         public void SendAck(string command) {
             if (!SendBool(command))
@@ -52,7 +69,9 @@ namespace NINA.Plugin.OnStepXTools.Tests {
                 return Unknown(command);
 
             var body = command[1..^1];
+            if (Refuse != null && Refuse(command)) return "0";
 
+            if (body == "GVN") return FirmwareVersion;
             if (body == "GXEM") return ((int)MountType).ToString(CultureInfo.InvariantCulture);
             if (body == "A?") return $"{MaxStars}{_currentStar}{_lastStar}";
             if (body == "AW") { AwCount++; return "1"; }
@@ -165,19 +184,19 @@ namespace NINA.Plugin.OnStepXTools.Tests {
             if (body.Length < 6 || body[4] != ',') return "0";
             var value = body[5..];
             switch (reg) {
-                case '0': _model["ax1"] = Atol(value); return "1";
-                case '1': _model["ax2"] = Atol(value); return "1";
-                case '2': _model["alt"] = Atol(value); return "1";
-                case '3': _model["azm"] = Atol(value); return "1";
-                case '4': _model["do"] = Atol(value); return "1";
-                case '5': _model["pd"] = Atol(value); return "1";
-                case '6': if (IsForkOrAltAz) _model["df"] = Atol(value); return "1";
-                case '7': if (!IsForkOrAltAz) _model["df"] = Atol(value); return "1";
-                case '8': _model["tf"] = Atol(value); return "1";
-                case 'a': _model["hcp"] = Atol(value); return "1";
-                case 'b': _model["hca"] = Atol(value); return "1";
-                case 'c': _model["dcp"] = Atol(value); return "1";
-                case 'd': _model["dca"] = Atol(value); return "1";
+                case '0': return SetCoefficient(reg, "ax1", value, 1296000);
+                case '1': return SetCoefficient(reg, "ax2", value, 1296000);
+                case '2': return SetCoefficient(reg, "alt", value, 32768);
+                case '3': return SetCoefficient(reg, "azm", value, 32768);
+                case '4': return SetCoefficient(reg, "do", value, 16384);
+                case '5': return SetCoefficient(reg, "pd", value, 512);
+                case '6': return IsForkOrAltAz ? SetCoefficient(reg, "df", value, 512) : "1";
+                case '7': return !IsForkOrAltAz ? SetCoefficient(reg, "df", value, 512) : "1";
+                case '8': return SetCoefficient(reg, "tf", value, 256);
+                case 'a': return SetCoefficient(reg, "hcp", value, 360);
+                case 'b': return SetCoefficient(reg, "hca", value, 16384);
+                case 'c': return SetCoefficient(reg, "dcp", value, 360);
+                case 'd': return SetCoefficient(reg, "dca", value, 16384);
                 case '9': return Control(value);
                 case 'A': _actualHa = value; return "1";
                 case 'B': _actualDec = value; return "1";
@@ -186,6 +205,14 @@ namespace NINA.Plugin.OnStepXTools.Tests {
                 case 'E': CommitStar(Atol(value)); return "1";
                 default: return Unknown(body);
             }
+        }
+
+        // As GeoAlign::setCoefficient(): a value beyond the limit is refused and the old value stays.
+        private string SetCoefficient(char reg, string key, string text, int limit) {
+            var value = Atol(text);
+            if (EnforceCoefficientLimits && Math.Abs((long)value) > limit) return "0";
+            if (SilentlyDroppedRegister != reg) _model[key] = value;
+            return "1";
         }
 
         private string Control(string value) {

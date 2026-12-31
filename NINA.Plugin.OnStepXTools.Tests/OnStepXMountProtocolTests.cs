@@ -46,6 +46,279 @@ namespace NINA.Plugin.OnStepXTools.Tests {
             Assert.Equal(14, readback.Dca);
         }
 
+        [Fact]
+        public async Task CoefficientWrite_ActivatesOnlyAfterTheReadBack() {
+            var simulator = new OnStepXSimulator();
+            var mount = new OnStepXMount(simulator);
+
+            await mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 10, DoCor = 20, Dca = 5 });
+
+            Assert.Equal(":SX09,2#", simulator.Commands[^1]);
+            var lastRead = simulator.Commands.FindLastIndex(c => c.StartsWith(":GX0", StringComparison.Ordinal));
+            var lastWrite = simulator.Commands.FindLastIndex(c => c.StartsWith(":SX0", StringComparison.Ordinal) && c != ":SX09,2#");
+            Assert.True(lastWrite < lastRead);
+            Assert.True(simulator.ModelIsReady);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_BeyondTheOnStepXLimits_SendsNothing() {
+            var simulator = new OnStepXSimulator { FirmwareVersion = "10.31b" };
+            var mount = new OnStepXMount(simulator);
+            await mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 111, DoCor = 222 });
+            simulator.Commands.Clear();
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients {
+                    Ax1Cor = 5, DoCor = 6, PdCor = -586, TfCor = -463
+                }));
+
+            Assert.Contains("pdCor -586 (limit 512)", ex.Message);
+            Assert.Contains("tfCor -463 (limit 256)", ex.Message);
+            Assert.DoesNotContain(simulator.Commands, c => c.StartsWith(":SX0", StringComparison.Ordinal));
+            // The model that was in the mount is still there, and still active.
+            var readback = await mount.GetCoefficientsAsync();
+            Assert.Equal(111, readback!.Ax1Cor);
+            Assert.Equal(222, readback.DoCor);
+            Assert.True(simulator.ModelIsReady);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_FirmwareWithoutLimits_AcceptsLargeValues() {
+            var simulator = new OnStepXSimulator { FirmwareVersion = "10.28s", EnforceCoefficientLimits = false };
+            var mount = new OnStepXMount(simulator);
+
+            await mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { PdCor = -586, TfCor = -463 });
+
+            var readback = await mount.GetCoefficientsAsync();
+            Assert.Equal(-586, readback!.PdCor);
+            Assert.Equal(-463, readback.TfCor);
+            Assert.True(simulator.ModelIsReady);
+        }
+
+        // A mount that already holds an active model (ax1Cor 111, doCor 222), with its command log emptied.
+        private static async Task<(OnStepXSimulator simulator, OnStepXMount mount)> MountWithModelAsync(string firmware = "10.31b") {
+            var simulator = new OnStepXSimulator { FirmwareVersion = firmware };
+            var mount = new OnStepXMount(simulator);
+            await mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 111, DoCor = 222 });
+            simulator.Commands.Clear();
+            return (simulator, mount);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_RefusedByTheMount_PutsThePreviousModelBack() {
+            // The version is not known to have limits, but the mount refuses the value anyway.
+            var (simulator, mount) = await MountWithModelAsync("10.28x");
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients {
+                    Ax1Cor = 5, DoCor = 6, PdCor = -586, TfCor = -463
+                }));
+
+            Assert.Contains("pdCor -586: refused", ex.Message);
+            Assert.Contains("has been put back", ex.Message);
+            Assert.DoesNotContain(":SX09,2#", simulator.Commands);
+            Assert.DoesNotContain(":SX09,0#", simulator.Commands);
+            // Nothing after the refused term was sent.
+            Assert.DoesNotContain(":SX08,-463#", simulator.Commands);
+            var readback = await mount.GetCoefficientsAsync();
+            Assert.Equal(111, readback!.Ax1Cor);
+            Assert.Equal(222, readback.DoCor);
+            Assert.Equal(0, readback.PdCor);
+            Assert.True(simulator.ModelIsReady);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_ValueNotStored_PutsThePreviousModelBackAndDoesNotActivate() {
+            // The mount answers 1 but the read-back differs: the read-back decides.
+            var simulator = new OnStepXSimulator();
+            var mount = new OnStepXMount(simulator);
+            await mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 111 });
+            simulator.Commands.Clear();
+            simulator.SilentlyDroppedRegister = '4';
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5, DoCor = 6 }));
+
+            Assert.Contains("doCor: sent 6, read 0", ex.Message);
+            Assert.DoesNotContain("refused", ex.Message);
+            Assert.Contains("has been put back", ex.Message);
+            Assert.DoesNotContain(":SX09,2#", simulator.Commands);
+            // It was sent once more before giving up.
+            Assert.Equal(2, simulator.Commands.Count(c => c == ":SX04,6#"));
+            Assert.Equal(111, (await mount.GetCoefficientsAsync())!.Ax1Cor);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_MountBusy_LeavesTheModelUnchanged() {
+            // While OnStepX slews it refuses every :SX0n command.
+            var (simulator, mount) = await MountWithModelAsync();
+            simulator.Refuse = c => c.StartsWith(":SX0", StringComparison.Ordinal);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5, DoCor = 6 }));
+
+            Assert.Contains("ax1Cor 5: refused", ex.Message);
+            Assert.Contains("is unchanged", ex.Message);
+            // The first write was tried twice; nothing else, so no clear and no activation.
+            Assert.Equal(new[] { ":SX00,5#", ":SX00,5#" },
+                simulator.Commands.Where(c => c.StartsWith(":SX0", StringComparison.Ordinal)));
+            var readback = await mount.GetCoefficientsAsync();
+            Assert.Equal(111, readback!.Ax1Cor);
+            Assert.Equal(222, readback.DoCor);
+            Assert.True(simulator.ModelIsReady);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_SlewStartsHalfway_SaysThatTheModelMayBeIncomplete() {
+            var (simulator, mount) = await MountWithModelAsync();
+            var busy = false;
+            simulator.Refuse = c => {
+                if (c.StartsWith(":SX04,", StringComparison.Ordinal)) busy = true;
+                return busy && c.StartsWith(":SX0", StringComparison.Ordinal);
+            };
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5, Ax2Cor = 6, DoCor = 7 }));
+
+            Assert.Contains("doCor 7: refused", ex.Message);
+            Assert.Contains("may now be incomplete", ex.Message);
+            Assert.DoesNotContain("put back.", ex.Message);
+            Assert.DoesNotContain("was cleared", ex.Message);
+            Assert.Equal(5, (await mount.GetCoefficientsAsync())!.Ax1Cor);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_ConnectionLostHalfway_DoesNotSayRefused() {
+            var (simulator, mount) = await MountWithModelAsync();
+            // From the fifth coefficient on nothing reaches the mount and nothing comes back.
+            var gone = false;
+            simulator.Refuse = c => { if (c.StartsWith(":SX04,", StringComparison.Ordinal)) gone = true; return gone; };
+            simulator.LoseReply = c => gone;
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5, Ax2Cor = 6, DoCor = 7 }));
+
+            Assert.Contains("doCor: no reply", ex.Message);
+            Assert.DoesNotContain("refused)", ex.Message);
+            Assert.Contains("may now be incomplete", ex.Message);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_OneCommandLost_IsSentAgain() {
+            var simulator = new OnStepXSimulator();
+            var mount = new OnStepXMount(simulator);
+            // The first write of doCor never reaches the mount.
+            var lost = false;
+            simulator.Refuse = c => c == ":SX04,7#" && !lost && (lost = true);
+
+            await mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5, DoCor = 7 });
+
+            Assert.Equal(7, (await mount.GetCoefficientsAsync())!.DoCor);
+            Assert.True(simulator.ModelIsReady);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_PreviousModelCannotBePutBack_ClearsTheModel() {
+            var (simulator, mount) = await MountWithModelAsync();
+            simulator.SilentlyDroppedRegister = '5';
+            // The new ax1Cor is accepted, writing the old one back is not.
+            var ax1Writes = 0;
+            simulator.Refuse = c => c.StartsWith(":SX00,", StringComparison.Ordinal) && ++ax1Writes > 1;
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5, PdCor = 6 }));
+
+            Assert.Contains("pdCor: sent 6, read 0", ex.Message);
+            Assert.Contains("was cleared", ex.Message);
+            Assert.Contains(":SX09,0#", simulator.Commands);
+            Assert.DoesNotContain(":SX09,2#", simulator.Commands);
+            Assert.False(simulator.ModelIsReady);
+            var readback = await mount.GetCoefficientsAsync();
+            Assert.Equal(0, readback!.Ax1Cor);
+            Assert.Equal(0, readback.DoCor);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_LostReplies_DoNotCostTheModel() {
+            var simulator = new OnStepXSimulator();
+            var mount = new OnStepXMount(simulator);
+            // The first reply to each of these gets lost: a read before the write, a write, a read
+            // during the read-back, and the activation.
+            var lost = new HashSet<string>();
+            var doReads = 0;
+            simulator.LoseReply = c =>
+                (c is ":GX02#" or ":SX05,6#" or ":SX09,2#" && lost.Add(c)) ||
+                (c == ":GX04#" && ++doReads == 2);
+
+            await mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5, DoCor = 7, PdCor = 6 });
+
+            var readback = await mount.GetCoefficientsAsync();
+            Assert.Equal(5, readback!.Ax1Cor);
+            Assert.Equal(7, readback.DoCor);
+            Assert.Equal(6, readback.PdCor);
+            Assert.True(simulator.ModelIsReady);
+            Assert.DoesNotContain(":SX09,0#", simulator.Commands);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_ActivationRefused_IsReported() {
+            var simulator = new OnStepXSimulator { Refuse = c => c == ":SX09,2#" };
+            var mount = new OnStepXMount(simulator);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5, DoCor = 6 }));
+
+            Assert.Contains("did not confirm the activation", ex.Message);
+            Assert.Equal(2, simulator.Commands.Count(c => c == ":SX09,2#"));
+            Assert.False(simulator.ModelIsReady);
+            Assert.DoesNotContain(":SX09,0#", simulator.Commands);
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_MountTypeNotReported_SendsNothing() {
+            // Without the mount type the register of dfCor is not known.
+            var simulator = new OnStepXSimulator { MountType = MountType.Fork, LoseReply = c => c == ":GXEM#" };
+            var mount = new OnStepXMount(simulator);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { DfCor = 42 }));
+
+            Assert.Contains("mount type", ex.Message);
+            Assert.DoesNotContain(simulator.Commands, c => c.StartsWith(":SX0", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_CancelledBeforeTheFirstWrite_SendsNothing() {
+            using var cts = new CancellationTokenSource();
+            var simulator = new OnStepXSimulator();
+            // Cancel during the last read before the writes would start.
+            simulator.Refuse = c => { if (c == ":GX0d#") cts.Cancel(); return false; };
+            var mount = new OnStepXMount(simulator);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5 }, cts.Token));
+
+            Assert.Contains(":GX0d#", simulator.Commands);
+            Assert.DoesNotContain(simulator.Commands, c => c.StartsWith(":SX0", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task CoefficientWrite_CancelledHalfway_StillWritesTheWholeModel() {
+            using var cts = new CancellationTokenSource();
+            var simulator = new OnStepXSimulator();
+            // Cancel as soon as the first coefficient arrives; nothing is refused.
+            simulator.Refuse = c => { if (c.StartsWith(":SX00,", StringComparison.Ordinal)) cts.Cancel(); return false; };
+            var mount = new OnStepXMount(simulator);
+
+            await mount.WriteCoefficientsAsync(new AlignmentModelCoefficients { Ax1Cor = 5, DoCor = 6, Dca = 7 }, cts.Token);
+
+            var readback = await mount.GetCoefficientsAsync();
+            Assert.Equal(5, readback!.Ax1Cor);
+            Assert.Equal(6, readback.DoCor);
+            Assert.Equal(7, readback.Dca);
+            Assert.True(simulator.ModelIsReady);
+        }
+
         [Theory]
         [InlineData(MountType.Fork)]
         [InlineData(MountType.AltAz)]

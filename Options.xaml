@@ -34,7 +34,7 @@
                 </Grid>
             </GroupBox>
 
-            <GroupBox Header="Grid Search Solver" Foreground="{DynamicResource PrimaryBrush}" Margin="0,8,0,0">
+            <GroupBox Header="Pointing Model Solvers" Foreground="{DynamicResource PrimaryBrush}" Margin="0,8,0,0">
                 <Grid Margin="4">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="220"/>
@@ -46,7 +46,7 @@
 
                     <TextBlock Grid.Row="0" Grid.Column="0" VerticalAlignment="Center"
                                Text="hcp/hca/dcp/dca formula:"
-                               ToolTip="Only used by the Grid Search pointing-model solver. Auto detects this from the connected controller's firmware version (fixed in OnStepX 10.28t) - override only for testing or if detection is unreliable for your setup."/>
+                               ToolTip="Used by both pointing-model solvers. Auto detects this from the connected controller's firmware version (fixed in OnStepX 10.28t) - override only for testing or if detection is unreliable for your setup."/>
                     <ComboBox  Grid.Row="0" Grid.Column="1" Margin="0,2"
                                SelectedValue="{Binding PluginOptions.DefaultHarmonicTermConvention}" SelectedValuePath="Tag">
                         <ComboBoxItem Tag="{x:Static model:HarmonicTermConvention.Auto}"
