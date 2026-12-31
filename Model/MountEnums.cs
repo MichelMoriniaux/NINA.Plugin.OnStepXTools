@@ -41,6 +41,9 @@ namespace NINA.Plugin.OnStepXTools.Model {
     // ONSTEPX_HARMONIC_TERM_BUG_REPORT.md), since the forward transform
     // (observedPlaceToMount()) instead behaves as if it were cos(axisAngle + hcp). Fixed in
     // 10.28t (see FirmwareVersion.IsAtLeast and ModelBuilder's use of it).
+    //
+    // PointingModelSolver (least squares) uses this only for the Dec harmonic on the west side of
+    // the pier: the reflected axis angle for AxisAngleFixed, cos(Dec + dcp) otherwise.
     public enum HarmonicTermConvention {
         // Detect from the connected controller's reported firmware version (:GVN#): 10.28t or
         // later -> AxisAngleFixed, otherwise PolarResidualLegacy. Falls back to

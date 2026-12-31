@@ -129,20 +129,31 @@ namespace NINA.Plugin.OnStepXTools.ModelManagement {
                 double siteLat = 45.0;
                 try { siteLat = _profile.ActiveProfile.AstrometrySettings.Latitude; } catch { }
 
-                // Only set (and only consulted) when SolverMethod == GridSearch - determines how
-                // ResidualsAfterModel below must evaluate the harmonic (hcp/hca/dcp/dca) terms so
-                // it matches whichever formula actually produced these coefficients.
+                // Only set (and only consulted) when SolverMethod == GridSearch.
                 var gridSearchMountType = MountType.GEM;
-                var gridSearchConvention = HarmonicTermConvention.PolarResidualLegacy;
+                // Which firmware generation the harmonic (hcp/hca/dcp/dca) terms are solved for;
+                // ResidualsAfterModel below must use the same one. The version is read once and
+                // used for both the convention and the coefficient limits.
+                var firmwareVersion = await ReadFirmwareVersionAsync(ct) ?? _mount.State.FirmwareVersion;
+                if (firmwareVersion == null)
+                    Logger.Warning("ModelBuilder: firmware version unknown, assuming firmware before 10.28t (legacy harmonic terms, no coefficient limits).");
+                var harmonicConvention = ResolveHarmonicTermConvention(opts.HarmonicTermConvention, firmwareVersion);
 
                 if (opts.Mode == BuildMode.FullSkyPointingModel) {
                     if (opts.SolverMethod == PointingSolverMethod.GridSearch) {
                         gridSearchMountType = await _mount.GetMountTypeAsync(ct);
-                        gridSearchConvention = await ResolveHarmonicTermConventionAsync(opts.HarmonicTermConvention, ct);
                         coefficients = GridSearchPointingModelSolver.Solve(
-                            goodPoints, siteLat, gridSearchMountType, gridSearchConvention);
+                            goodPoints, siteLat, gridSearchMountType, harmonicConvention);
                     } else {
-                        coefficients = PointingModelSolver.Solve(goodPoints, siteLat);
+                        // Keep the solution within what this firmware accepts (10.29a and later),
+                        // otherwise the write below is refused.
+                        var limits = AlignmentModelLimits.For(firmwareVersion);
+                        var limitedTerms = new List<string>();
+                        coefficients = PointingModelSolver.Solve(
+                            goodPoints, siteLat, harmonicConvention, limits, limitedTerms);
+                        if (limitedTerms.Count > 0)
+                            Logger.Warning($"ModelBuilder: terms held at the OnStepX limit (or left out): {string.Join(", ", limitedTerms)}. " +
+                                           "OnStepX accepts no larger value, so the model fits less well than an unlimited solution.");
                     }
                     Logger.Info($"ModelBuilder: {goodPoints.Count} good points → {opts.SolverMethod} solver returned {(coefficients != null ? "coefficients" : "null (need ≥ 6 points)")}.");
 
@@ -181,9 +192,10 @@ namespace NINA.Plugin.OnStepXTools.ModelManagement {
                     residualsAfterModel = new List<ResidualPoint>();
                 } else if (opts.Mode == BuildMode.FullSkyPointingModel && opts.SolverMethod == PointingSolverMethod.GridSearch) {
                     residualsAfterModel = goodPoints.Select(p => GridSearchPointingModelSolver.EvaluateResidual(
-                        p, coefficients, siteLat, gridSearchMountType, gridSearchConvention)).ToList();
+                        p, coefficients, siteLat, gridSearchMountType, harmonicConvention)).ToList();
                 } else {
-                    residualsAfterModel = goodPoints.Select(p => PointingModelSolver.EvaluateResidual(p, coefficients, siteLat)).ToList();
+                    residualsAfterModel = goodPoints.Select(p => PointingModelSolver.EvaluateResidual(
+                        p, coefficients, siteLat, harmonicConvention)).ToList();
                 }
 
                 // NotifyCompleted is always called so the UI panel updates even on partial failure
@@ -204,14 +216,10 @@ namespace NINA.Plugin.OnStepXTools.ModelManagement {
         // upstream hcp/hca/dcp/dca fix (10.28t) is present. Falls back to PolarResidualLegacy
         // if the version can't be read/parsed - safer to assume the bug is still present than
         // to assume a fix that isn't there.
-        private async Task<HarmonicTermConvention> ResolveHarmonicTermConventionAsync(
-            HarmonicTermConvention configured, CancellationToken ct) {
+        private static HarmonicTermConvention ResolveHarmonicTermConvention(
+            HarmonicTermConvention configured, FirmwareVersion? version) {
 
             if (configured != HarmonicTermConvention.Auto) return configured;
-
-            FirmwareVersion? version = null;
-            try { version = await _mount.GetFirmwareVersionAsync(ct); }
-            catch (Exception ex) { Logger.Error($"ResolveHarmonicTermConvention: failed to read firmware version: {ex.Message}"); }
 
             var convention = version != null && version.IsAtLeast(10, 28, 't')
                 ? HarmonicTermConvention.AxisAngleFixed
@@ -221,6 +229,16 @@ namespace NINA.Plugin.OnStepXTools.ModelManagement {
                 : "unknown";
             Logger.Info($"ModelBuilder: detected firmware {versionText} → HarmonicTermConvention.{convention}.");
             return convention;
+        }
+
+        // Null when the version cannot be read or parsed.
+        private async Task<FirmwareVersion?> ReadFirmwareVersionAsync(CancellationToken ct) {
+            try { return await _mount.GetFirmwareVersionAsync(ct); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) {
+                Logger.Error($"ModelBuilder: failed to read firmware version: {ex.Message}");
+                return null;
+            }
         }
 
         private async Task ProcessPointAsync(

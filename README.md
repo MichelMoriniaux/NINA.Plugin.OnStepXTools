@@ -307,10 +307,10 @@ errH = ax1Cor − altCor·sinH·tanD + azmCor·cosH·tanD
 errD = −ax2Cor·p − altCor·cosH − azmCor·sinH
        + dfCor·(cosLat·cosH + sinLat·tanD)
        − tfCor·(cosLat·cosH·sinD − sinLat·cosD)
-       − dca·cos(D+dcp)·p
+       − dca·cos(D′+dcp)·p
 ```
 
-Where `p` = pier side (+1 pierEast, −1 pierWest) matching OnStep's convention.
+Where `p` = pier side (+1 pierEast, −1 pierWest) matching OnStep's convention, and `D′` is the Dec axis angle that OnStepX 10.28t and later use for the harmonic: `D` on pierEast, `180° − D` on pierWest (`−180° − D` in the southern hemisphere). For older firmware (`PolarResidualLegacy`) the solver keeps `D′ = D`.
 
 Key implementation notes:
 - `dH = −errRA / cos(Dec)` — HA arcseconds, not RA on-sky arcseconds
@@ -318,6 +318,8 @@ Key implementation notes:
 - `ax2Cor`, `doCor`, and harmonics carry the **pier sign**
 - `dfCor` uses the latitude-aware GEM formula (not the simplified fork formula)
 - `tfCor` includes site latitude in both ΔH and ΔD
+- On OnStepX 10.29a and later the solution is kept within the firmware's coefficient limits (`Align.bounds.h`: `altCor`/`azmCor` 32768″, `doCor` 16384″, `pdCor`/`dfCor` 512″, `tfCor` 256″, `hca`/`dca` 16384″). A term beyond its limit is fixed at the limit, a harmonic (`hca`, `dca`) beyond its limit is left out, and the other terms are solved again; the log names those terms
+- Coefficients are read back before the model is activated. If one does not read back as sent, the model is not activated and the plugin puts back the model that was in the mount (or clears it when that fails), because OnStepX saves an active model at park. Recent OnStepX (after 10.30e) refuses all of this while it slews, parks, homes or calculates a model; the error message says in which state the mount was left
 
 **Minimum points:** 6 (for 12 unknowns). Reliable polar alignment extraction requires 30+ points well distributed across both pier sides and all declination zones.
 
